@@ -1,0 +1,851 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SCADA — PROYECTO PAE</title>
+<link href="https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=Rajdhani:wght@400;600;700&family=Orbitron:wght@400;700;900&display=swap" rel="stylesheet">
+
+<!-- ═══════════════════════════════════════════════════════
+     FIREBASE — Lectura en tiempo real
+     Estructura esperada:
+       GPRS_REC/DATOS/{uid}/nivelgprs       (número)
+       GPRS_REC/DATOS/{uid}/temperaturagprs (número)
+       GPRS/DATOS/{uid}/nivel               (número)
+       GPRS/DATOS/{uid}/temperatura         (número)
+════════════════════════════════════════════════════════ -->
+<script type="module">
+  import { initializeApp }             from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+  import { getDatabase, ref, onValue } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js";
+
+  const firebaseConfig = {
+    databaseURL: "https://proyecto-pae-7eb6d-default-rtdb.firebaseio.com/",
+    projectId:   "proyecto-pae-7eb6d",
+    // apiKey: "TU_API_KEY_SI_LO_REQUIERE",
+  };
+
+  // ══════════════════════════════════════════════════════
+  //  LÓGICA DE PRIORIDAD:
+  //  - GPRS tiene prioridad siempre que esté enviando datos
+  //  - Si GPRS no actualiza en TIMEOUT_MS ms → usa GPRS_REC
+  //  - En cuanto GPRS vuelva a enviar → recupera prioridad
+  // ══════════════════════════════════════════════════════
+  const TIMEOUT_MS = 10000; // 10 seg sin datos de GPRS → fallback a GPRS_REC
+
+  // Timestamps de última actualización de cada fuente
+  const TS = { gprs: 0, rec: 0 };
+
+  // Últimos valores por fuente
+  window.LAST = { rn: null, rt: null, gn: null, gt: null };
+
+  // Fuente activa actual (para mostrar en badge)
+  window.FUENTE_ACTIVA = null;
+
+  // Historial para 4 gráficas independientes
+  // rn = GPRS_REC nivel | rt = GPRS_REC temp
+  // gn = GPRS nivel     | gt = GPRS temp
+  const MAX = 60;
+  window.HIST = {
+    rn_labels:[], rn:[],
+    rt_labels:[], rt:[],
+    gn_labels:[], gn:[],
+    gt_labels:[], gt:[],
+  };
+
+  function setStatus(txt, cls) {
+    const el = document.getElementById('fb-status');
+    if (el) { el.textContent = txt; el.className = 'fb-badge fb-' + cls; }
+  }
+
+  // Cola de logs (módulo ES6 no puede llamar addLog directamente)
+  window._logQ = [];
+  window.qLog  = (m, n) => window._logQ.push({ m, n });
+
+  try {
+    const app = initializeApp(firebaseConfig);
+    const db  = getDatabase(app);
+    setStatus('CONECTANDO…', 'connecting');
+
+    // ── GPRS_REC / DATOS ──────────────────────────────────
+    onValue(ref(db, 'GPRS_REC/DATOS'), (snap) => {
+      setStatus('CONECTADO', 'ok');
+      const data = snap.val();
+      if (!data) return;
+      const keys = Object.keys(data).sort();
+      const u    = data[keys[keys.length - 1]];
+      const nivel = parseFloat(u.nivelgprs       ?? u.nivel       ?? 0);
+      const temp  = parseFloat(u.temperaturagprs ?? u.temperatura ?? 0);
+
+      window.LAST.rn = nivel;
+      window.LAST.rt = temp;
+      TS.rec = Date.now();
+
+      // Tarjeta GPRS_REC siempre se actualiza
+      actualizarCard('rec', nivel, temp);
+
+      const t = hhmmss();
+      pushHist('rn', nivel, t);
+      pushHist('rt', temp, t);
+
+      // Solo actualiza lectura única si GPRS está en timeout
+      const gprsActivo = (Date.now() - TS.gprs) < TIMEOUT_MS;
+      if (!gprsActivo) {
+        // GPRS lleva más de TIMEOUT_MS sin datos → GPRS_REC toma el control
+        if (window.FUENTE_ACTIVA !== 'GPRS_REC') {
+          window.FUENTE_ACTIVA = 'GPRS_REC';
+          qLog('⚠ GPRS sin señal — Lectura consolidada cambia a GPRS_REC', 'advertencia');
+        }
+        actualizarLecturaUnica(nivel, temp, 'GPRS_REC');
+      }
+
+      setText('last-update', hhmmss());
+      setText('last-update-f', hhmmss());
+    }, err => { setStatus('ERROR', 'error'); qLog('GPRS_REC: '+err.message,'critico'); });
+
+    // ── GPRS / DATOS ──────────────────────────────────────
+    onValue(ref(db, 'GPRS/DATOS'), (snap) => {
+      setStatus('CONECTADO', 'ok');
+      const data = snap.val();
+      if (!data) return;
+      const keys = Object.keys(data).sort();
+      const u    = data[keys[keys.length - 1]];
+      const nivel = parseFloat(u.nivel       ?? 0);
+      const temp  = parseFloat(u.temperatura ?? 0);
+
+      window.LAST.gn = nivel;
+      window.LAST.gt = temp;
+      TS.gprs = Date.now();
+
+      // Tarjeta GPRS siempre se actualiza
+      actualizarCard('gprs', nivel, temp);
+
+      const t = hhmmss();
+      pushHist('gn', nivel, t);
+      pushHist('gt', temp, t);
+
+      // GPRS tiene PRIORIDAD → siempre actualiza lectura única
+      if (window.FUENTE_ACTIVA !== 'GPRS') {
+        window.FUENTE_ACTIVA = 'GPRS';
+        qLog('✔ Lectura consolidada activa: GPRS (prioridad)', 'info');
+      }
+      actualizarLecturaUnica(nivel, temp, 'GPRS');
+
+      setText('last-update', hhmmss());
+      setText('last-update-f', hhmmss());
+    }, err => { setStatus('ERROR', 'error'); qLog('GPRS: '+err.message,'critico'); });
+
+  } catch(e) {
+    setStatus('ERROR INIT', 'error');
+    qLog('Error Firebase: ' + e.message, 'critico');
+  }
+
+  // ── Helpers ────────────────────────────────────────────
+  function hhmmss() { return new Date().toLocaleTimeString('es-EC'); }
+
+  function pushHist(key, val, t) {
+    const H = window.HIST;
+    H[key].push(val);
+    H[key+'_labels'].push(t);
+    if (H[key].length > MAX)           H[key].shift();
+    if (H[key+'_labels'].length > MAX) H[key+'_labels'].shift();
+    window._refreshChart?.(key);
+  }
+
+  function setText(id, v) { const e = document.getElementById(id); if(e) e.textContent = v; }
+
+  function actualizarCard(id, nivel, temp) {
+    // Las tarjetas individuales muestran el valor SIN colores de alerta
+    // El semáforo rojo/ámbar SOLO está en la Lectura Consolidada
+    setValNeutral('v-'+id+'-nivel', nivel);
+    setValNeutral('v-'+id+'-temp',  temp);
+    setBarNeutral('bar-'+id+'-nivel', nivel, 0, 100);
+    setBarNeutral('bar-'+id+'-temp',  temp,  0, 120);
+    // La card siempre se ve normal (sin borde rojo ni ámbar)
+    const card = document.getElementById('card-'+id);
+    if (card) {
+      card.classList.remove('st-ok','st-warn','st-crit');
+      card.classList.add('st-ok');
+    }
+    pulse('dot-'+id+'-n'); pulse('dot-'+id+'-t');
+    setText('path-'+id+'-n', nivel.toFixed(1)+'%');
+    setText('path-'+id+'-t', temp.toFixed(1)+'°C');
+  }
+
+  function setValCol(id, val, warn, crit) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = isNaN(val) ? '—' : val.toFixed(1);
+    el.classList.remove('v-ok','v-warn','v-crit');
+    el.classList.add(val>=crit?'v-crit':val>=warn?'v-warn':'v-ok');
+  }
+
+  // Muestra el valor en color neutro (cian) sin importar el nivel
+  function setValNeutral(id, val) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = isNaN(val) ? '—' : val.toFixed(1);
+    el.classList.remove('v-ok','v-warn','v-crit');
+    el.classList.add('v-neutral');
+  }
+
+  // Barra siempre en color azul, sin rojo ni ámbar
+  function setBarNeutral(id, val, mn, mx) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const pct = Math.min(100, Math.max(0, (val-mn)/(mx-mn)*100));
+    el.style.width = pct + '%';
+    el.style.background = 'var(--azul)';
+  }
+
+  function setBar(id, val, mn, mx) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const pct = Math.min(100, Math.max(0, (val-mn)/(mx-mn)*100));
+    el.style.width = pct + '%';
+    el.style.background = pct>=80?'var(--rojo)':pct>=65?'var(--ambar)':'var(--verde)';
+  }
+
+  function pulse(id) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.style.background = '#fff';
+    setTimeout(() => el.style.background = 'var(--verde)', 300);
+  }
+
+  // ── Cuadro de lectura única ────────────────────────────
+  // Muestra el valor REAL de la fuente activa (sin promedios)
+  // GPRS = prioridad. GPRS_REC = fallback si GPRS > TIMEOUT_MS sin datos
+  // Solo este cuadro dispara alarmas
+  const ALARM_COOLDOWN = {};
+  function actualizarLecturaUnica(nivel, temp, fuente) {
+    // Mostrar valores directos de la fuente activa
+    setValCol('lu-nivel', nivel, 80, 95);
+    setValCol('lu-temp',  temp,  80, 100);
+    setBar('lu-nivel-bar', nivel, 0, 100);
+    setBar('lu-temp-bar',  temp,  0, 120);
+
+    // Estado visual del cuadro
+    const box = document.getElementById('lectura-unica');
+    if (box) {
+      box.classList.remove('lu-ok','lu-warn','lu-crit');
+      box.classList.add(nivel>=95||temp>=100?'lu-crit':nivel>=80||temp>=80?'lu-warn':'lu-ok');
+    }
+    setText('lu-ts', new Date().toLocaleTimeString('es-EC'));
+    setText('lu-src', fuente);
+
+    // Badge color según fuente
+    const srcEl = document.getElementById('lu-src');
+    if (srcEl) {
+      srcEl.style.borderColor = fuente==='GPRS' ? 'var(--verde)' : 'var(--ambar)';
+      srcEl.style.color       = fuente==='GPRS' ? 'var(--verde)' : 'var(--ambar)';
+      srcEl.style.background  = fuente==='GPRS' ? 'rgba(0,255,136,.06)' : 'rgba(255,179,0,.06)';
+    }
+
+    // Sistema global
+    const sysEl = document.getElementById('sys-estado');
+    if (sysEl) {
+      if      (nivel>=95||temp>=100) { sysEl.textContent='ALARMA CRÍTICA'; sysEl.className='sys-pill crit'; }
+      else if (nivel>=80||temp>=80)  { sysEl.textContent='ADVERTENCIA';    sysEl.className='sys-pill warn'; }
+      else                           { sysEl.textContent='SISTEMA OPERATIVO'; sysEl.className='sys-pill ok'; }
+    }
+
+    // ── ALARMAS — solo desde aquí ──────────────────────
+    const now = Date.now();
+    function alarm(key, msg, nivel) {
+      if (ALARM_COOLDOWN[key] && now - ALARM_COOLDOWN[key] < 15000) return;
+      ALARM_COOLDOWN[key] = now;
+      qLog('['+fuente+'] '+msg, nivel);
+    }
+
+    if      (nivel >= 95) alarm('n-crit', '⛔ Nivel CRÍTICO: '   +nivel.toFixed(1)+'%',   'critico');
+    else if (nivel >= 80) alarm('n-warn', '⚠ Nivel elevado: '    +nivel.toFixed(1)+'%',   'advertencia');
+    else                  delete ALARM_COOLDOWN['n-crit'], delete ALARM_COOLDOWN['n-warn'];
+
+    if      (temp >= 100) alarm('t-crit', '⛔ Temperatura CRÍTICA: '+temp.toFixed(1)+'°C','critico');
+    else if (temp >= 80)  alarm('t-warn', '⚠ Temperatura alta: '   +temp.toFixed(1)+'°C','advertencia');
+    else                  delete ALARM_COOLDOWN['t-crit'], delete ALARM_COOLDOWN['t-warn'];
+
+    // Indicador de fuente activa en sidebar
+    setText('lu-fuente-sidebar', '▶ ' + fuente);
+  }
+</script>
+
+<style>
+:root{
+  --bg:#07090d; --bg2:#0b0f16; --panel:#091220; --border:#152840;
+  --verde:#00ff88; --ambar:#ffb300; --rojo:#ff2244;
+  --azul:#00c2ff; --cian:#00ffe0; --lila:#7b61ff;
+  --blanco:#bdd8f0; --gris:#3a5a70;
+  --font-mono:'Share Tech Mono',monospace;
+  --font-hud:'Orbitron',monospace;
+  --font-ui:'Rajdhani',sans-serif;
+}
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+html,body{background:var(--bg);color:var(--blanco);font-family:var(--font-ui);min-height:100vh;overflow-x:hidden}
+body::after{content:'';position:fixed;inset:0;pointer-events:none;z-index:9999;
+  background:repeating-linear-gradient(0deg,transparent,transparent 3px,rgba(0,194,255,.014) 3px,rgba(0,194,255,.014) 4px)}
+
+/* ═══ HEADER ═══ */
+.header{display:flex;align-items:center;justify-content:space-between;padding:12px 28px;
+  background:linear-gradient(180deg,#0c1d2e 0%,var(--bg2) 100%);
+  border-bottom:1px solid var(--border);position:sticky;top:0;z-index:100;
+  box-shadow:0 4px 40px rgba(0,194,255,.07)}
+.logo{font-family:var(--font-hud);line-height:1.1}
+.logo-sub{font-size:8px;letter-spacing:5px;color:var(--gris)}
+.logo-main{font-size:17px;font-weight:900;letter-spacing:4px;color:var(--cian);text-shadow:0 0 25px rgba(0,255,224,.35)}
+.hdr-center{text-align:center;font-family:var(--font-mono)}
+.hdr-clock{font-size:24px;color:var(--blanco);letter-spacing:3px}
+.hdr-date{font-size:8px;color:var(--gris);letter-spacing:2px;margin-top:3px}
+.hdr-right{display:flex;flex-direction:column;align-items:flex-end;gap:6px}
+.sys-pill{font-family:var(--font-hud);font-size:10px;font-weight:700;letter-spacing:2px;
+  padding:5px 14px;border-radius:2px;border:1px solid;transition:all .3s}
+.sys-pill.ok  {color:var(--verde);border-color:var(--verde);background:rgba(0,255,136,.07)}
+.sys-pill.warn{color:var(--ambar);border-color:var(--ambar);background:rgba(255,179,0,.08);animation:blink 1.5s infinite}
+.sys-pill.crit{color:var(--rojo);border-color:var(--rojo);background:rgba(255,34,68,.1);animation:blink .6s infinite}
+@keyframes blink{0%,100%{opacity:1}50%{opacity:.3}}
+.fb-badge{font-family:var(--font-mono);font-size:9px;padding:3px 10px;border-radius:2px;border:1px solid;letter-spacing:1px}
+.fb-ok        {color:var(--verde);border-color:var(--verde)}
+.fb-connecting{color:var(--ambar);border-color:var(--ambar);animation:blink 1s infinite}
+.fb-error     {color:var(--rojo);border-color:var(--rojo)}
+
+/* ═══ LAYOUT ═══ */
+.wrap{display:grid;grid-template-columns:1fr 300px;min-height:calc(100vh - 68px)}
+.main{padding:18px 20px;display:flex;flex-direction:column;gap:16px;overflow-y:auto}
+.side{background:var(--bg2);border-left:1px solid var(--border);display:flex;flex-direction:column;overflow:hidden}
+
+/* ═══ SECTION LABEL ═══ */
+.sec-label{font-family:var(--font-hud);font-size:8px;letter-spacing:4px;color:var(--gris);
+  display:flex;align-items:center;gap:10px;margin-bottom:12px}
+.sec-label::after{content:'';flex:1;height:1px;background:var(--border)}
+.sdot{width:6px;height:6px;border-radius:50%;background:var(--azul);box-shadow:0 0 6px var(--azul);flex-shrink:0}
+
+/* ═══ DEVICE CARDS ═══ */
+.devices-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.device-card{background:var(--panel);border:1px solid var(--border);border-radius:5px;padding:18px;
+  position:relative;overflow:hidden;transition:border-color .4s,box-shadow .4s}
+.device-card::before{content:'';position:absolute;top:0;left:0;right:0;height:3px;transition:background .4s}
+.device-card.st-ok  {border-color:rgba(0,255,136,.18)}
+.device-card.st-ok::before  {background:var(--verde);box-shadow:0 0 10px var(--verde)}
+.device-card.st-warn{border-color:var(--ambar);animation:wg 2s infinite}
+.device-card.st-warn::before{background:var(--ambar)}
+.device-card.st-crit{border-color:var(--rojo);animation:cg .8s infinite}
+.device-card.st-crit::before{background:var(--rojo)}
+@keyframes wg{0%,100%{box-shadow:0 0 18px rgba(255,179,0,.08)}50%{box-shadow:0 0 28px rgba(255,179,0,.22)}}
+@keyframes cg{0%,100%{box-shadow:0 0 18px rgba(255,34,68,.12)}50%{box-shadow:0 0 36px rgba(255,34,68,.38)}}
+
+.dev-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}
+.dev-name{font-family:var(--font-hud);font-size:12px;font-weight:700;letter-spacing:3px;color:var(--cian);text-shadow:0 0 12px rgba(0,255,224,.25)}
+.dev-badge{font-family:var(--font-mono);font-size:8px;color:var(--gris);background:rgba(255,255,255,.03);
+  border:1px solid var(--border);padding:3px 7px;border-radius:2px}
+
+.metrics{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px}
+.metric{background:rgba(255,255,255,.02);border:1px solid rgba(255,255,255,.04);border-radius:4px;padding:10px 12px}
+.metric-label{font-family:var(--font-ui);font-size:9px;font-weight:700;letter-spacing:2px;color:var(--gris);text-transform:uppercase}
+.metric-value-row{display:flex;align-items:baseline;gap:4px;margin:6px 0 4px}
+.metric-value{font-family:var(--font-hud);font-size:26px;font-weight:700;line-height:1;transition:color .3s}
+.metric-value.v-ok     {color:var(--verde);text-shadow:0 0 10px rgba(0,255,136,.4)}
+.metric-value.v-warn   {color:var(--ambar);text-shadow:0 0 10px rgba(255,179,0,.5)}
+.metric-value.v-crit   {color:var(--rojo);text-shadow:0 0 14px rgba(255,34,68,.7);animation:blink .8s infinite}
+.metric-value.v-neutral{color:var(--cian);text-shadow:0 0 10px rgba(0,194,255,.35)}
+.metric-unit{font-family:var(--font-mono);font-size:10px;color:var(--gris)}
+.bar-bg{height:4px;background:rgba(255,255,255,.05);border-radius:3px;overflow:hidden}
+.bar-fg{height:100%;border-radius:3px;transition:width .7s ease,background .3s;width:0%}
+.dev-path{font-family:var(--font-mono);font-size:7px;color:rgba(255,255,255,.12);
+  padding:3px 7px;border:1px solid rgba(255,255,255,.04);border-radius:2px}
+
+/* ═══ LECTURA ÚNICA ═══ */
+#lectura-unica{
+  border-radius:6px;border:1px solid var(--border);
+  background:var(--panel);padding:22px 28px;
+  position:relative;overflow:hidden;
+  display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:24px;
+  transition:border-color .4s,box-shadow .4s;
+}
+#lectura-unica::before{content:'';position:absolute;top:0;left:0;right:0;height:4px;transition:background .4s}
+#lectura-unica::after{content:'LECTURA CONSOLIDADA';position:absolute;top:10px;left:50%;transform:translateX(-50%);
+  font-family:var(--font-hud);font-size:7px;letter-spacing:4px;color:var(--gris);white-space:nowrap}
+
+#lectura-unica.lu-ok  {border-color:rgba(0,255,136,.3);box-shadow:0 0 30px rgba(0,255,136,.06)}
+#lectura-unica.lu-ok::before  {background:var(--verde);box-shadow:0 0 14px var(--verde)}
+#lectura-unica.lu-warn{border-color:var(--ambar);box-shadow:0 0 30px rgba(255,179,0,.14);animation:wg 2s infinite}
+#lectura-unica.lu-warn::before{background:var(--ambar)}
+#lectura-unica.lu-crit{border-color:var(--rojo);box-shadow:0 0 40px rgba(255,34,68,.22);animation:cg .8s infinite}
+#lectura-unica.lu-crit::before{background:var(--rojo)}
+
+.lu-block{display:flex;flex-direction:column;align-items:center;gap:4px;padding:10px 0}
+.lu-label{font-family:var(--font-hud);font-size:8px;letter-spacing:3px;color:var(--gris)}
+.lu-value{font-family:var(--font-hud);font-size:52px;font-weight:900;line-height:1;
+  transition:color .3s;text-align:center}
+.lu-value.v-ok  {color:var(--verde);text-shadow:0 0 30px rgba(0,255,136,.5)}
+.lu-value.v-warn{color:var(--ambar);text-shadow:0 0 30px rgba(255,179,0,.6)}
+.lu-value.v-crit{color:var(--rojo);text-shadow:0 0 40px rgba(255,34,68,.8);animation:blink .7s infinite}
+.lu-unit{font-family:var(--font-mono);font-size:14px;color:var(--gris)}
+.lu-bar-wrap{width:100%;max-width:160px}
+.lu-bar-bg{height:6px;background:rgba(255,255,255,.06);border-radius:3px;overflow:hidden;margin-top:6px}
+.lu-bar-fg{height:100%;border-radius:3px;transition:width .8s ease,background .3s;width:0%}
+
+.lu-divider{width:1px;height:80px;background:var(--border);flex-shrink:0}
+
+.lu-meta{display:flex;flex-direction:column;align-items:center;gap:8px}
+.lu-ts{font-family:var(--font-mono);font-size:10px;color:var(--gris)}
+.lu-src-badge{font-family:var(--font-hud);font-size:8px;letter-spacing:2px;padding:4px 12px;
+  border-radius:2px;border:1px solid var(--azul);color:var(--azul);background:rgba(0,194,255,.06)}
+.lu-icon{font-size:28px;opacity:.5}
+
+/* ═══ CHARTS — 4 INDEPENDIENTES ═══ */
+.charts-4{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.chart-card{background:var(--panel);border:1px solid var(--border);border-radius:4px;padding:14px 16px}
+.chart-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
+.chart-title{font-family:var(--font-hud);font-size:8px;letter-spacing:2px;color:var(--gris)}
+.chart-live-val{font-family:var(--font-hud);font-size:13px;font-weight:700;transition:color .3s}
+.chart-live-val.v-ok  {color:var(--verde);text-shadow:0 0 8px rgba(0,255,136,.4)}
+.chart-live-val.v-warn{color:var(--ambar);text-shadow:0 0 8px rgba(255,179,0,.5)}
+.chart-live-val.v-crit{color:var(--rojo); text-shadow:0 0 8px rgba(255,34,68,.6)}
+.chart-unit-sm{font-family:var(--font-mono);font-size:9px;color:var(--gris);margin-left:2px}
+
+/* ═══ SIDEBAR ═══ */
+.side-section{padding:12px 14px;border-bottom:1px solid var(--border)}
+.side-title{font-family:var(--font-hud);font-size:8px;letter-spacing:3px;color:var(--gris);
+  display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
+.badge-cnt{background:var(--rojo);color:#fff;font-family:var(--font-mono);font-size:9px;
+  padding:2px 8px;border-radius:10px;box-shadow:0 0 8px rgba(255,34,68,.5);min-width:22px;text-align:center}
+
+.kpi-mini-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.kpi-mini{background:rgba(255,255,255,.02);border:1px solid var(--border);border-radius:3px;padding:8px 10px}
+.kpi-mini-label{font-family:var(--font-mono);font-size:7px;color:var(--gris);letter-spacing:1px}
+.kpi-mini-val{font-family:var(--font-hud);font-size:14px;font-weight:700;color:var(--azul);margin-top:3px;
+  text-shadow:0 0 8px rgba(0,194,255,.3)}
+
+.path-list{display:flex;flex-direction:column;gap:4px}
+.path-row{display:flex;align-items:center;gap:7px;font-family:var(--font-mono);font-size:8px;
+  padding:5px 8px;border:1px solid var(--border);border-radius:2px;background:rgba(255,255,255,.01)}
+.path-dot{width:5px;height:5px;border-radius:50%;flex-shrink:0;transition:background .2s,box-shadow .2s}
+.path-dot.ok  {background:var(--verde);box-shadow:0 0 5px var(--verde)}
+.path-dot.idle{background:var(--gris)}
+.path-key{color:var(--azul);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:7px}
+.path-val{color:var(--blanco);white-space:nowrap}
+
+#alarm-list{list-style:none;display:flex;flex-direction:column;gap:4px;
+  overflow-y:auto;padding-right:2px;flex:1}
+#alarm-list::-webkit-scrollbar{width:2px}
+#alarm-list::-webkit-scrollbar-thumb{background:var(--border);border-radius:2px}
+.alarm-item{padding:6px 10px;border-left:3px solid;border-radius:0 3px 3px 0;
+  background:rgba(255,255,255,.015);animation:slideIn .25s ease}
+@keyframes slideIn{from{transform:translateX(-6px);opacity:0}to{transform:none;opacity:1}}
+.alarm-item.al-critico    {border-color:var(--rojo);background:rgba(255,34,68,.05)}
+.alarm-item.al-advertencia{border-color:var(--ambar);background:rgba(255,179,0,.04)}
+.alarm-item.al-info       {border-color:var(--azul);background:rgba(0,194,255,.03)}
+.al-time{font-family:var(--font-mono);font-size:7px;color:var(--gris)}
+.al-level{font-family:var(--font-hud);font-size:7px;font-weight:700;letter-spacing:1px;margin:1px 0}
+.alarm-item.al-critico     .al-level{color:var(--rojo)}
+.alarm-item.al-advertencia .al-level{color:var(--ambar)}
+.alarm-item.al-info        .al-level{color:var(--azul)}
+.al-msg{font-family:var(--font-ui);font-size:11px;color:var(--blanco);line-height:1.3}
+
+.btn-grid{display:grid;grid-template-columns:1fr 1fr;gap:5px}
+.cbtn{font-family:var(--font-hud);font-size:8px;font-weight:700;letter-spacing:1px;
+  padding:8px 4px;border-radius:3px;border:1px solid;background:transparent;cursor:pointer;transition:all .2s;text-align:center}
+.cbtn.g{color:var(--verde);border-color:var(--verde)} .cbtn.g:hover{background:rgba(0,255,136,.1)}
+.cbtn.r{color:var(--rojo); border-color:var(--rojo)}  .cbtn.r:hover{background:rgba(255,34,68,.1)}
+.cbtn.a{color:var(--ambar);border-color:var(--ambar)} .cbtn.a:hover{background:rgba(255,179,0,.1)}
+.cbtn.b{color:var(--azul); border-color:var(--azul)}  .cbtn.b:hover{background:rgba(0,194,255,.1)}
+
+.footer{padding:7px 28px;background:var(--bg2);border-top:1px solid var(--border);
+  display:flex;justify-content:space-between;font-family:var(--font-mono);font-size:8px;color:var(--gris);letter-spacing:.5px}
+
+@media(max-width:1050px){.wrap{grid-template-columns:1fr}.side{border-left:none;border-top:1px solid var(--border)}}
+@media(max-width:720px){.devices-grid,.charts-4{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+
+<!-- ═══ HEADER ═══ -->
+<header class="header">
+  <div class="logo">
+    <div class="logo-sub">SISTEMA DE MONITOREO INDUSTRIAL</div>
+    <div class="logo-main">PROYECTO PAE</div>
+  </div>
+  <div class="hdr-center">
+    <div class="hdr-clock" id="clock">--:--:--</div>
+    <div class="hdr-date"  id="clock-date"></div>
+  </div>
+  <div class="hdr-right">
+    <div class="sys-pill ok" id="sys-estado">SISTEMA OPERATIVO</div>
+    <div class="fb-badge fb-connecting" id="fb-status">INICIALIZANDO</div>
+  </div>
+</header>
+
+<!-- ═══ MAIN WRAP ═══ -->
+<div class="wrap">
+<div class="main">
+
+  <!-- 1. TARJETAS DE DISPOSITIVOS -->
+  <div>
+    <div class="sec-label"><span class="sdot"></span>DISPOSITIVOS EN LÍNEA</div>
+    <div class="devices-grid">
+
+      <!-- GPRS_REC -->
+      <div class="device-card st-ok" id="card-rec">
+        <div class="dev-header">
+          <div class="dev-name">GPRS_REC</div>
+          <div class="dev-badge">📡 RECEPTOR</div>
+        </div>
+        <div class="metrics">
+          <div class="metric">
+            <div class="metric-label">Nivel GPRS</div>
+            <div class="metric-value-row">
+              <div class="metric-value v-ok" id="v-rec-nivel">—</div>
+              <div class="metric-unit">%</div>
+            </div>
+            <div class="bar-bg"><div class="bar-fg" id="bar-rec-nivel"></div></div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">Temperatura</div>
+            <div class="metric-value-row">
+              <div class="metric-value v-ok" id="v-rec-temp">—</div>
+              <div class="metric-unit">°C</div>
+            </div>
+            <div class="bar-bg"><div class="bar-fg" id="bar-rec-temp"></div></div>
+          </div>
+        </div>
+        <div class="dev-path">🔥 GPRS_REC/DATOS/{uid}/nivelgprs · temperaturagprs</div>
+      </div>
+
+      <!-- GPRS -->
+      <div class="device-card st-ok" id="card-gprs">
+        <div class="dev-header">
+          <div class="dev-name">GPRS</div>
+          <div class="dev-badge">📶 TRANSMISOR</div>
+        </div>
+        <div class="metrics">
+          <div class="metric">
+            <div class="metric-label">Nivel</div>
+            <div class="metric-value-row">
+              <div class="metric-value v-ok" id="v-gprs-nivel">—</div>
+              <div class="metric-unit">%</div>
+            </div>
+            <div class="bar-bg"><div class="bar-fg" id="bar-gprs-nivel"></div></div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">Temperatura</div>
+            <div class="metric-value-row">
+              <div class="metric-value v-ok" id="v-gprs-temp">—</div>
+              <div class="metric-unit">°C</div>
+            </div>
+            <div class="bar-bg"><div class="bar-fg" id="bar-gprs-temp"></div></div>
+          </div>
+        </div>
+        <div class="dev-path">🔥 GPRS/DATOS/{uid}/nivel · temperatura</div>
+      </div>
+
+    </div>
+  </div>
+
+  <!-- 2. CUADRO DE LECTURA ÚNICA -->
+  <div>
+    <div class="sec-label"><span class="sdot"></span>LECTURA CONSOLIDADA — ÚLTIMO VALOR RECIBIDO</div>
+    <div id="lectura-unica" class="lu-ok">
+
+      <!-- NIVEL -->
+      <div class="lu-block">
+        <div class="lu-label">NIVEL</div>
+        <div style="display:flex;align-items:baseline;gap:6px">
+          <div class="lu-value v-ok" id="lu-nivel">—</div>
+          <div class="lu-unit">%</div>
+        </div>
+        <div class="lu-bar-wrap">
+          <div class="lu-bar-bg"><div class="lu-bar-fg" id="lu-nivel-bar"></div></div>
+        </div>
+      </div>
+
+      <!-- META CENTRAL -->
+      <div class="lu-meta">
+        <div class="lu-icon">📊</div>
+        <div class="lu-ts" id="lu-ts">--:--:--</div>
+        <div class="lu-src-badge" id="lu-src">ESPERANDO…</div>
+      </div>
+
+      <!-- TEMPERATURA -->
+      <div class="lu-block">
+        <div class="lu-label">TEMPERATURA</div>
+        <div style="display:flex;align-items:baseline;gap:6px">
+          <div class="lu-value v-ok" id="lu-temp">—</div>
+          <div class="lu-unit">°C</div>
+        </div>
+        <div class="lu-bar-wrap">
+          <div class="lu-bar-bg"><div class="lu-bar-fg" id="lu-temp-bar"></div></div>
+        </div>
+      </div>
+
+    </div>
+  </div>
+
+  <!-- 3. 4 GRÁFICAS INDEPENDIENTES -->
+  <div>
+    <div class="sec-label"><span class="sdot"></span>TENDENCIAS HISTÓRICAS INDEPENDIENTES</div>
+    <div class="charts-4">
+
+      <!-- Chart 1: GPRS_REC Nivel -->
+      <div class="chart-card">
+        <div class="chart-header">
+          <div class="chart-title">GPRS_REC — NIVEL (%)</div>
+          <div>
+            <span class="chart-live-val v-ok" id="clv-rn">—</span>
+            <span class="chart-unit-sm">%</span>
+          </div>
+        </div>
+        <canvas id="ch-rn" height="100"></canvas>
+      </div>
+
+      <!-- Chart 2: GPRS_REC Temperatura -->
+      <div class="chart-card">
+        <div class="chart-header">
+          <div class="chart-title">GPRS_REC — TEMPERATURA (°C)</div>
+          <div>
+            <span class="chart-live-val v-ok" id="clv-rt">—</span>
+            <span class="chart-unit-sm">°C</span>
+          </div>
+        </div>
+        <canvas id="ch-rt" height="100"></canvas>
+      </div>
+
+      <!-- Chart 3: GPRS Nivel -->
+      <div class="chart-card">
+        <div class="chart-header">
+          <div class="chart-title">GPRS — NIVEL (%)</div>
+          <div>
+            <span class="chart-live-val v-ok" id="clv-gn">—</span>
+            <span class="chart-unit-sm">%</span>
+          </div>
+        </div>
+        <canvas id="ch-gn" height="100"></canvas>
+      </div>
+
+      <!-- Chart 4: GPRS Temperatura -->
+      <div class="chart-card">
+        <div class="chart-header">
+          <div class="chart-title">GPRS — TEMPERATURA (°C)</div>
+          <div>
+            <span class="chart-live-val v-ok" id="clv-gt">—</span>
+            <span class="chart-unit-sm">°C</span>
+          </div>
+        </div>
+        <canvas id="ch-gt" height="100"></canvas>
+      </div>
+
+    </div>
+  </div>
+
+</div><!-- /main -->
+
+<!-- ═══ SIDEBAR ═══ -->
+<div class="side">
+
+  <div class="side-section">
+    <div class="side-title">KPIs</div>
+    <div class="kpi-mini-grid">
+      <div class="kpi-mini">
+        <div class="kpi-mini-label">UPTIME</div>
+        <div class="kpi-mini-val" id="kpi-uptime">00:00</div>
+      </div>
+      <div class="kpi-mini">
+        <div class="kpi-mini-label">ALARMAS</div>
+        <div class="kpi-mini-val" style="color:var(--rojo)" id="kpi-alarmas">0</div>
+      </div>
+      <div class="kpi-mini">
+        <div class="kpi-mini-label">FUENTE ACTIVA</div>
+        <div class="kpi-mini-val" style="font-size:9px;color:var(--verde)" id="lu-fuente-sidebar">—</div>
+      </div>
+      <div class="kpi-mini">
+        <div class="kpi-mini-label">SYNC</div>
+        <div class="kpi-mini-val" style="font-size:9px" id="last-update">—</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="side-section">
+    <div class="side-title">RUTAS EN VIVO</div>
+    <div class="path-list">
+      <div class="path-row"><div class="path-dot idle" id="dot-rec-n"></div><div class="path-key">GPRS_REC / nivelgprs</div><div class="path-val" id="path-rec-n">—</div></div>
+      <div class="path-row"><div class="path-dot idle" id="dot-rec-t"></div><div class="path-key">GPRS_REC / temperaturagprs</div><div class="path-val" id="path-rec-t">—</div></div>
+      <div class="path-row"><div class="path-dot idle" id="dot-gprs-n"></div><div class="path-key">GPRS / nivel</div><div class="path-val" id="path-gprs-n">—</div></div>
+      <div class="path-row"><div class="path-dot idle" id="dot-gprs-t"></div><div class="path-key">GPRS / temperatura</div><div class="path-val" id="path-gprs-t">—</div></div>
+    </div>
+  </div>
+
+  <div class="side-section" style="flex:1;overflow:hidden;display:flex;flex-direction:column;gap:8px">
+    <div class="side-title">
+      ALARMAS Y EVENTOS
+      <span class="badge-cnt" id="alarm-count">0</span>
+    </div>
+    <ul id="alarm-list"></ul>
+    <button class="cbtn b" style="width:100%;margin-top:4px" onclick="ackAlarmas()">✓ RECONOCER ALARMAS</button>
+  </div>
+
+  <div class="side-section">
+    <div class="side-title">CONTROL MANUAL</div>
+    <div class="btn-grid">
+      <button class="cbtn g" onclick="setSys('SISTEMA OPERATIVO','ok')">▶ INICIO</button>
+      <button class="cbtn r" onclick="setSys('PARADA TOTAL','crit')">⏹ PARADA</button>
+      <button class="cbtn a" onclick="setSys('ALERTA ACTIVA','warn')">⚠ ALERTA</button>
+      <button class="cbtn b" onclick="addLog('Prueba manual','info')">🔔 TEST</button>
+    </div>
+  </div>
+
+</div><!-- /side -->
+</div><!-- /wrap -->
+
+<div class="footer">
+  <span>PROYECTO PAE — SCADA v2.0</span>
+  <span>🔥 proyecto-pae-7eb6d-default-rtdb.firebaseio.com</span>
+  <span>SYNC: <strong id="last-update-f" style="color:var(--verde)">—</strong></span>
+</div>
+
+<!-- ═══ SCRIPTS ═══ -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<script>
+
+// ── RELOJ ──────────────────────────────────────────────
+function tick() {
+  const n = new Date();
+  document.getElementById('clock').textContent = n.toLocaleTimeString('es-EC');
+  document.getElementById('clock-date').textContent =
+    n.toLocaleDateString('es-EC',{weekday:'long',day:'2-digit',month:'long',year:'numeric'}).toUpperCase();
+}
+setInterval(tick, 1000); tick();
+
+// ── UPTIME ─────────────────────────────────────────────
+const t0 = Date.now();
+setInterval(() => {
+  const s = Math.floor((Date.now()-t0)/1000);
+  document.getElementById('kpi-uptime').textContent =
+    String(Math.floor(s/3600)).padStart(2,'0')+':'+String(Math.floor((s%3600)/60)).padStart(2,'0');
+}, 1000);
+
+// ── ALARMAS ────────────────────────────────────────────
+let alarmCnt = 0;
+const _lvl = { critico:'⛔ CRÍTICO', advertencia:'⚠ ADVERTENCIA', info:'ℹ INFO' };
+
+function addLog(msg, nivel) {
+  const ts = new Date().toLocaleTimeString('es-EC');
+  const li = document.createElement('li');
+  li.className = 'alarm-item al-' + nivel;
+  li.innerHTML = `<div class="al-time">${ts}</div><div class="al-level">${_lvl[nivel]||nivel.toUpperCase()}</div><div class="al-msg">${msg}</div>`;
+  const list = document.getElementById('alarm-list');
+  list.insertBefore(li, list.firstChild);
+  while (list.children.length > 40) list.removeChild(list.lastChild);
+  if (nivel !== 'info') {
+    alarmCnt++;
+    document.getElementById('alarm-count').textContent = alarmCnt;
+    document.getElementById('kpi-alarmas').textContent  = alarmCnt;
+  }
+  if      (nivel === 'critico')    beep(880);
+  else if (nivel === 'advertencia') beep(520);
+}
+
+// Procesar cola del módulo ES6
+setInterval(() => {
+  if (!window._logQ) return;
+  window._logQ.splice(0).forEach(({ m, n }) => addLog(m, n));
+}, 80);
+
+function beep(f) {
+  try {
+    const ctx = new (window.AudioContext||window.webkitAudioContext)();
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.connect(g); g.connect(ctx.destination);
+    o.frequency.value = f; o.type = 'square';
+    g.gain.setValueAtTime(.06, ctx.currentTime);
+    g.gain.exponentialRampToValueAtTime(.001, ctx.currentTime+.35);
+    o.start(); o.stop(ctx.currentTime+.35);
+  } catch(e) {}
+}
+
+function ackAlarmas() {
+  document.getElementById('alarm-list').innerHTML = '';
+  alarmCnt = 0;
+  document.getElementById('alarm-count').textContent = '0';
+  document.getElementById('kpi-alarmas').textContent  = '0';
+  addLog('Alarmas reconocidas por operador', 'info');
+}
+
+function setSys(txt, cls) {
+  const el = document.getElementById('sys-estado');
+  el.textContent = txt; el.className = 'sys-pill ' + cls;
+  addLog('Estado cambiado: ' + txt, cls==='crit'?'critico':cls==='warn'?'advertencia':'info');
+}
+
+// ── CHARTS — 4 INDEPENDIENTES ──────────────────────────
+Chart.defaults.color       = '#3a5a70';
+Chart.defaults.borderColor = 'rgba(21,40,64,.6)';
+
+const CFG = {
+  rn: { color:'#00ffe0', warn:80, crit:95,  lv:'clv-rn' },
+  rt: { color:'#ff7744', warn:80, crit:100, lv:'clv-rt' },
+  gn: { color:'#7b61ff', warn:80, crit:95,  lv:'clv-gn' },
+  gt: { color:'#00c2ff', warn:80, crit:100, lv:'clv-gt' },
+};
+
+function mkChart(canvasId, color) {
+  return new Chart(document.getElementById(canvasId), {
+    type: 'line',
+    data: {
+      labels: [],
+      datasets: [{
+        data: [], borderColor: color, borderWidth: 1.8,
+        pointRadius: 0, tension: .45, fill: true,
+        backgroundColor: color.replace(')',', 0.06)').replace('rgb','rgba'),
+      }]
+    },
+    options: {
+      animation: false, responsive: true, maintainAspectRatio: true,
+      plugins: { legend: { display: false } },
+      scales: {
+        x: { ticks: { display: false }, grid: { color: 'rgba(21,40,64,.5)' } },
+        y: { ticks: { font: { family: 'Share Tech Mono', size: 8 } }, grid: { color: 'rgba(21,40,64,.5)' } }
+      }
+    }
+  });
+}
+
+const CHARTS = {
+  rn: mkChart('ch-rn', '#00ffe0'),
+  rt: mkChart('ch-rt', '#ff7744'),
+  gn: mkChart('ch-gn', '#7b61ff'),
+  gt: mkChart('ch-gt', '#00c2ff'),
+};
+
+// Conectar el callback del módulo
+window._refreshChart = function(key) {
+  const H = window.HIST;
+  if (!H || !CHARTS[key]) return;
+  const ch  = CHARTS[key];
+  const cfg = CFG[key];
+
+  ch.data.labels            = [...H[key + '_labels']];
+  ch.data.datasets[0].data  = [...H[key]];
+  ch.update('none');
+
+  // Live value badge
+  const last = H[key][H[key].length - 1];
+  if (last === undefined) return;
+  const lvEl = document.getElementById(cfg.lv);
+  if (lvEl) {
+    lvEl.textContent = last.toFixed(1);
+    lvEl.classList.remove('v-ok','v-warn','v-crit');
+    lvEl.classList.add(last >= cfg.crit ? 'v-crit' : last >= cfg.warn ? 'v-warn' : 'v-ok');
+  }
+
+  // Gradiente dinámico de color según estado
+  const col = last >= cfg.crit ? '#ff2244' : last >= cfg.warn ? '#ffb300' : cfg.color;
+  ch.data.datasets[0].borderColor = col;
+  ch.update('none');
+};
+
+// Sincronizar sidebar path dots y valores
+// (Los dots son pulsados desde el módulo via pulse() — ya mapeado a dot-rec-n/t y dot-gprs-n/t)
+
+addLog('Sistema SCADA iniciado — conectando a Firebase…', 'info');
+</script>
+</body>
+</html>
